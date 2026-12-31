@@ -47,7 +47,10 @@ also from `ports` and `env`), and
 `o` opens its URL (its `browser_alias` one, shown in its place, when the port has one). The
 prompt only navigates — sections and `:q` — so nothing that changes a stack is ever a typed
 word. Each key runs the command a shell would, and its output stays on screen; under `-n`, each is a
-dry run. `worktrees` lists every worktree magictree has recorded: `enter` opens that
+dry run. `worktrees` lists every worktree magictree has recorded and what runs in each,
+read again every 5 seconds: `15 up`, `7 up, 8 down` when some of it crashed, failed or keeps
+restarting, `stopped`, `gone` when the checkout no longer exists, or `?` when Docker does
+not answer. `enter` opens that
 one's stack, `x` removes it (`magictree rm`, after a `y`: a dirty checkout is refused and
 the branch is kept), and `c` runs `magictree gc --all` to reclaim what gone ones left
 behind. Outside a repository the screen starts there. Without a terminal, a bare

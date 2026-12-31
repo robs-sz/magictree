@@ -512,6 +512,12 @@ fn recorded_worktrees(paths: &Paths, repo_key: &str) -> Vec<PathBuf> {
 }
 
 fn read_assignment(path: &Path) -> Option<Assignment> {
+    read_assignment_or(path, |path| {
+        eprintln!("warning: ignoring unreadable port block {}", path.display());
+    })
+}
+
+fn read_assignment_or(path: &Path, unreadable: impl Fn(&Path)) -> Option<Assignment> {
     if path.extension().and_then(|value| value.to_str()) != Some("json") {
         return None;
     }
@@ -521,7 +527,7 @@ fn read_assignment(path: &Path) -> Option<Assignment> {
         Err(_) => {
             // A corrupt block must not read as "no ports reserved": another
             // worktree would claim them while the owner still holds them.
-            eprintln!("warning: ignoring unreadable port block {}", path.display());
+            unreadable(path);
             None
         }
     }
@@ -794,6 +800,20 @@ pub struct RecordedWorktree {
     /// repository. `None` when no record ever named a path, which is also what
     /// `gc` leaves alone.
     pub live: Option<bool>,
+    /// What runs there. `None` until [`active_worktree_rows`] has asked, and when
+    /// Docker could not say.
+    pub running: Option<Running>,
+}
+
+/// How much of a worktree's stack runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Running {
+    /// Host processes and containers that run.
+    pub up: usize,
+    /// Those that should and do not: a process that died without being
+    /// stopped, a container that failed or keeps restarting. A container that
+    /// finished with 0 did its job and is in neither count.
+    pub down: usize,
 }
 
 /// Rows for `list --all`: every worktree the state dir holds a record of, in
@@ -805,6 +825,119 @@ pub struct RecordedWorktree {
 /// outside magictree keeps both until `gc` — so the union is what magictree
 /// watched, rather than what is running.
 pub fn all_worktree_rows(paths: &Paths) -> Vec<RecordedWorktree> {
+    worktree_records(paths, read_assignment)
+}
+
+/// The same rows with what runs in each, for a caller that owns the terminal:
+/// nothing is printed, whatever cannot be read.
+pub fn active_worktree_rows(paths: &Paths) -> Vec<RecordedWorktree> {
+    let mut rows = worktree_records(paths, |path| read_assignment_or(path, |_| {}));
+    let containers = containers();
+    for row in &mut rows {
+        let dir = paths.worktree_dir(&row.repo_key, &row.worktree_id);
+        row.running = running(&dir, row.path.as_deref(), containers.as_deref());
+    }
+    rows
+}
+
+/// A container as `docker ps` lists it, with the labels that say whose it is.
+struct Container {
+    state: String,
+    status: String,
+    /// The worktree magictree started it for.
+    worktree: String,
+    project: String,
+    project_dir: String,
+}
+
+impl Container {
+    fn belongs_to(&self, worktree: &Path, project: Option<&str>) -> bool {
+        if !self.worktree.is_empty() {
+            return same_worktree(Path::new(&self.worktree), worktree);
+        }
+        // Recreated by a plain `docker compose up`, a service loses
+        // magictree's label and is still part of the stack.
+        project == Some(self.project.as_str()) && Path::new(&self.project_dir).starts_with(worktree)
+    }
+}
+
+/// Every Compose container on the machine, in one call: asking Compose per
+/// worktree costs a process each. `None` when Docker did not answer.
+fn containers() -> Option<Vec<Container>> {
+    let output = Command::new("docker")
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            "label=com.docker.compose.project",
+            "--format",
+            "{{.State}}\t{{.Status}}\t{{.Label \"magictree.worktree\"}}\t\
+             {{.Label \"com.docker.compose.project\"}}\t\
+             {{.Label \"com.docker.compose.project.working_dir\"}}",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    Some(parse_containers(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn parse_containers(raw: &str) -> Vec<Container> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t').map(str::to_string);
+            Some(Container {
+                state: fields.next()?,
+                status: fields.next()?,
+                worktree: fields.next()?,
+                project: fields.next()?,
+                project_dir: fields.next()?,
+            })
+        })
+        .collect()
+}
+
+fn running(
+    dir: &Path,
+    worktree: Option<&Path>,
+    containers: Option<&[Container]>,
+) -> Option<Running> {
+    let mut running = Running::default();
+    for (name, _) in run::recorded(dir) {
+        // `stop` drops the pid file, so one without its process is a crash.
+        match run::running(dir, &name) {
+            Some(_) => running.up += 1,
+            None => running.down += 1,
+        }
+    }
+    let Some(containers) = containers else {
+        // Only a stack with containers needs Docker's answer, and `up` leaves
+        // an override file behind for each of its Compose projects.
+        let composed = std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("override-"))
+        });
+        return (!composed).then_some(running);
+    };
+    let project = recorded_project(dir);
+    for container in containers {
+        if !worktree.is_some_and(|path| container.belongs_to(path, project.as_deref())) {
+            continue;
+        }
+        match container.state.as_str() {
+            "running" => running.up += 1,
+            "restarting" | "dead" => running.down += 1,
+            "exited" if !container.status.starts_with("Exited (0)") => running.down += 1,
+            _ => {}
+        }
+    }
+    Some(running)
+}
+
+fn worktree_records(
+    paths: &Paths,
+    read_assignment: impl Fn(&Path) -> Option<Assignment>,
+) -> Vec<RecordedWorktree> {
     let mut records: BTreeMap<(String, String), RecordedWorktree> = BTreeMap::new();
 
     if let Ok(entries) = std::fs::read_dir(paths.blocks_dir()) {
@@ -820,6 +953,7 @@ pub fn all_worktree_rows(paths: &Paths) -> Vec<RecordedWorktree> {
                 path: None,
                 ports: String::new(),
                 live: None,
+                running: None,
             });
             if record.path.is_none() {
                 record.path = assignment.worktree_path.clone().map(PathBuf::from);
@@ -857,6 +991,7 @@ pub fn all_worktree_rows(paths: &Paths) -> Vec<RecordedWorktree> {
                     path: None,
                     ports: String::new(),
                     live: None,
+                    running: None,
                 });
                 if record.path.is_none() {
                     record.path = Some(PathBuf::from(owner));
@@ -987,4 +1122,32 @@ fn admin_id(common_dir: &Path, worktree: &Path) -> Option<String> {
 
 fn canonical_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_counts_what_should_run_and_does_not() {
+        let state = tempfile::tempdir().expect("state dir");
+        std::fs::write(state.path().join("env"), "COMPOSE_PROJECT_NAME=billing\n").expect("env");
+        let containers = parse_containers(
+            "running\tUp 5 days (healthy)\t/code/billing\tbilling\t/code/billing\n\
+             running\tUp 2 hours\t\tbilling\t/code/billing/deploy\n\
+             running\tUp 2 hours\t\tbilling\t/elsewhere/billing\n\
+             running\tUp 2 hours\t/code/other\tother\t/code/other\n\
+             exited\tExited (0) 5 days ago\t/code/billing\tbilling\t/code/billing\n\
+             exited\tExited (255) 5 days ago\t/code/billing\tbilling\t/code/billing\n\
+             restarting\tRestarting (1) 3 seconds ago\t/code/billing\tbilling\t/code/billing\n",
+        );
+        let read = |containers| running(state.path(), Some(Path::new("/code/billing")), containers);
+
+        assert_eq!(read(Some(&containers)), Some(Running { up: 2, down: 2 }));
+        assert_eq!(read(Some(&[])), Some(Running::default()));
+
+        assert_eq!(read(None), Some(Running::default()), "host services only");
+        std::fs::write(state.path().join("override-1.yml"), "").expect("override");
+        assert_eq!(read(None), None, "Docker holds the answer and gave none");
+    }
 }

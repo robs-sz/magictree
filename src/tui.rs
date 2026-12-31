@@ -21,7 +21,7 @@ use crate::paths::Paths;
 use crate::ports;
 use crate::repo::{Repo, PRIMARY_WORKTREE_ID};
 use crate::run;
-use crate::worktrees::{self, RecordedWorktree};
+use crate::worktrees::{self, RecordedWorktree, Running};
 use anyhow::{bail, Context, Result};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -40,6 +40,9 @@ use std::time::Duration;
 
 /// How often the services view asks for the stack's state again.
 const REFRESH: Duration = Duration::from_secs(2);
+/// How often the worktree list is read again while it is on screen. A read asks
+/// git about every checkout, which costs far more than one stack does.
+const LIST_REFRESH: Duration = Duration::from_secs(5);
 /// How long the event loop waits for a key before drawing again.
 const TICK: Duration = Duration::from_millis(100);
 /// Lines of a log kept in memory; older ones scroll away.
@@ -239,6 +242,8 @@ pub enum Msg {
         generation: u64,
         result: Result<Snapshot, Problem>,
     },
+    /// A fresh read of the worktree list.
+    Worktrees(Vec<RecordedWorktree>),
     /// A line a running command printed.
     Output(String),
     /// The running command ended.
@@ -388,7 +393,8 @@ pub struct App {
     pub generation: u64,
     pub stack: Option<Result<Snapshot, Problem>>,
     pub services: TableState,
-    pub worktrees: Vec<RecordedWorktree>,
+    /// `None` until the first read is in.
+    pub worktrees: Option<Vec<RecordedWorktree>>,
     pub worktree_state: TableState,
     pub ports_state: TableState,
     pub env_state: TableState,
@@ -418,7 +424,7 @@ impl App {
             generation: 0,
             stack: None,
             services: TableState::default(),
-            worktrees: Vec::new(),
+            worktrees: None,
             worktree_state: TableState::default(),
             ports_state: TableState::default(),
             env_state: TableState::default(),
@@ -464,10 +470,25 @@ impl App {
             .is_some_and(|activity| activity.ok.is_none())
     }
 
+    fn worktree_rows(&self) -> &[RecordedWorktree] {
+        self.worktrees.as_deref().unwrap_or_default()
+    }
+
+    fn selected_worktree(&self) -> Option<&RecordedWorktree> {
+        self.worktree_rows().get(self.worktree_state.selected()?)
+    }
+
     pub fn set_worktrees(&mut self, rows: Vec<RecordedWorktree>) {
+        // The list changes under the reader, and `x` must never land on a
+        // row that slid into the selected one's place.
         let selected = self
-            .worktree_state
-            .selected()
+            .selected_worktree()
+            .and_then(|old| {
+                rows.iter().position(|row| {
+                    row.repo_key == old.repo_key && row.worktree_id == old.worktree_id
+                })
+            })
+            .or(self.worktree_state.selected())
             .unwrap_or(0)
             .min(rows.len().saturating_sub(1));
         self.worktree_state.select(if rows.is_empty() {
@@ -475,7 +496,7 @@ impl App {
         } else {
             Some(selected)
         });
-        self.worktrees = rows;
+        self.worktrees = Some(rows);
     }
 
     pub fn on_msg(&mut self, msg: Msg) -> Option<Effect> {
@@ -502,6 +523,10 @@ impl App {
                 let (ports, env) = (self.port_rows().len(), self.env_rows().len());
                 step(&mut self.ports_state, ports, 0);
                 step(&mut self.env_state, env, 0);
+                None
+            }
+            Msg::Worktrees(rows) => {
+                self.set_worktrees(rows);
                 None
             }
             Msg::Output(line) => {
@@ -784,7 +809,7 @@ impl App {
     /// `magictree rm` a shell would run, so a dirty checkout is refused and
     /// the branch is kept.
     fn remove_selected(&mut self) -> Option<Effect> {
-        let row = self.worktrees.get(self.worktree_state.selected()?)?;
+        let row = self.selected_worktree()?;
         if row.live == Some(true) && row.worktree_id == PRIMARY_WORKTREE_ID {
             self.notice = Some(
                 "the primary checkout is the repository itself: it is never removed".to_string(),
@@ -854,7 +879,7 @@ impl App {
     }
 
     fn on_worktrees_key(&mut self, code: KeyCode) -> Option<Effect> {
-        let count = self.worktrees.len();
+        let count = self.worktree_rows().len();
         match code {
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Esc | KeyCode::Char('w') => {
@@ -877,7 +902,7 @@ impl App {
                 });
             }
             KeyCode::Enter | KeyCode::Char('l') => {
-                let row = self.worktrees.get(self.worktree_state.selected()?)?;
+                let row = self.selected_worktree()?;
                 let path = match (&row.path, row.live) {
                     (Some(path), Some(true)) => path.clone(),
                     _ => {
@@ -1086,7 +1111,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             // must never push a service off the screen it is reporting on.
             let available = frame.area().height.saturating_sub(chrome);
             let rows = match app.view {
-                View::Worktrees => app.worktrees.len(),
+                View::Worktrees => app.worktree_rows().len(),
                 View::Ports => app.port_rows().len(),
                 View::Env => app.env_rows().len(),
                 _ => app.rows().len(),
@@ -1457,10 +1482,27 @@ fn draw_services(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(table, area, &mut app.services);
 }
 
+/// What runs in a worktree, or that its checkout is gone.
+fn worktree_state(row: &RecordedWorktree) -> (String, Color) {
+    match (row.live, row.running) {
+        (Some(false), _) => ("gone".to_string(), Color::Red),
+        (None, _) | (_, None) => ("?".to_string(), Color::DarkGray),
+        (_, Some(Running { up: 0, .. })) => ("stopped".to_string(), Color::DarkGray),
+        (_, Some(Running { up, down: 0 })) => (format!("{up} up"), Color::Green),
+        (_, Some(Running { up, down })) => (format!("{up} up, {down} down"), Color::Yellow),
+    }
+}
+
 fn draw_worktrees(frame: &mut Frame, app: &mut App, area: Rect) {
     let block = panel("worktrees".to_string());
-    if app.worktrees.is_empty() {
-        let paragraph = Paragraph::new("no worktrees recorded; `magictree up` records one")
+    let rows = app.worktrees.as_deref().unwrap_or_default();
+    if rows.is_empty() {
+        let text = if app.worktrees.is_some() {
+            "no worktrees recorded; `magictree up` records one"
+        } else {
+            "reading the worktrees…"
+        };
+        let paragraph = Paragraph::new(text)
             .style(Style::new().fg(Color::DarkGray))
             .block(block);
         frame.render_widget(paragraph, area);
@@ -1473,36 +1515,33 @@ fn draw_worktrees(frame: &mut Frame, app: &mut App, area: Rect) {
             .unwrap_or_else(|| path.display().to_string()),
         None => row.repo_key.clone(),
     };
-    let repo_width = app
-        .worktrees
+    let repo_width = rows
         .iter()
         .map(|row| repository(row).chars().count())
         .max()
         .unwrap_or(0)
         .clamp(10, 28) as u16;
-    let id_width = app
-        .worktrees
+    let id_width = rows
         .iter()
         .map(|row| row.worktree_id.chars().count())
         .max()
         .unwrap_or(0)
         .clamp(8, 28) as u16;
-    let ports_width = app
-        .worktrees
+    let ports_width = rows
         .iter()
         .map(|row| row.ports.chars().count())
         .max()
         .unwrap_or(0)
         .clamp(5, 36) as u16;
+    let state_width = rows
+        .iter()
+        .map(|row| worktree_state(row).0.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(7) as u16;
     let table = Table::new(
-        app.worktrees.iter().map(|row| {
-            // The same three words `list --all` prints.
-            let (state, color) = match row.live {
-                Some(true) if row.worktree_id == PRIMARY_WORKTREE_ID => ("primary", Color::Green),
-                Some(true) => ("live", Color::Green),
-                Some(false) => ("gone", Color::Red),
-                None => ("?", Color::DarkGray),
-            };
+        rows.iter().map(|row| {
+            let (state, color) = worktree_state(row);
             let current = row.path.is_some() && row.path == app.target;
             Row::new([
                 Cell::from(repository(row)),
@@ -1529,7 +1568,7 @@ fn draw_worktrees(frame: &mut Frame, app: &mut App, area: Rect) {
         [
             Constraint::Length(repo_width),
             Constraint::Length(id_width),
-            Constraint::Length(7),
+            Constraint::Length(state_width),
             Constraint::Length(ports_width),
             Constraint::Min(10),
         ],
@@ -1695,21 +1734,25 @@ impl Following {
 struct Driver {
     exe: PathBuf,
     dry_run: bool,
-    paths: Paths,
     tx: Sender<Msg>,
     /// Wakes the refresher before its interval is up.
     wake: Sender<()>,
     /// The worktree the refresher reads, and the generation it answers for.
     watched: Arc<Mutex<(Option<PathBuf>, u64)>>,
+    /// Wakes the lister, which reads only while `listing` is set.
+    wake_list: Sender<()>,
+    listing: Arc<AtomicBool>,
     following: Option<Following>,
     /// The pid of the command in the pane, while it runs.
     running: Arc<Mutex<Option<u32>>>,
 }
 
 impl Driver {
-    /// A log is followed only while its section is on screen, however the
-    /// screen left it.
+    /// A log is followed, and the worktree list read, only while its section
+    /// is on screen, however the screen left it.
     fn settle(&mut self, app: &App) {
+        self.listing
+            .store(app.view == View::Worktrees, Ordering::Relaxed);
         if app.view != View::Logs {
             self.unfollow();
         }
@@ -1719,7 +1762,8 @@ impl Driver {
         match effect {
             Effect::Refresh => self.watch(app),
             Effect::ListWorktrees => {
-                app.set_worktrees(worktrees::all_worktree_rows(&self.paths));
+                self.listing.store(true, Ordering::Relaxed);
+                let _ = self.wake_list.send(());
                 // The stack behind the list may have changed with it.
                 self.watch(app);
             }
@@ -1951,14 +1995,38 @@ fn refresher(watched: Arc<Mutex<(Option<PathBuf>, u64)>>, wake: Receiver<()>, tx
                 return;
             }
         }
-        match wake.recv_timeout(REFRESH) {
-            Ok(()) => {
-                // One read answers every request that queued up behind it.
-                while wake.try_recv().is_ok() {}
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        if !wait(&wake, REFRESH) {
+            return;
         }
+    }
+}
+
+/// Read the worktree list every [`LIST_REFRESH`] while it is on screen, or as
+/// soon as the screen asks.
+fn lister(paths: Paths, listing: Arc<AtomicBool>, wake: Receiver<()>, tx: Sender<Msg>) {
+    loop {
+        if listing.load(Ordering::Relaxed) {
+            let rows = worktrees::active_worktree_rows(&paths);
+            if tx.send(Msg::Worktrees(rows)).is_err() {
+                return;
+            }
+        }
+        if !wait(&wake, LIST_REFRESH) {
+            return;
+        }
+    }
+}
+
+/// Sleep until `interval` is up or the screen asks; false once it is gone.
+fn wait(wake: &Receiver<()>, interval: Duration) -> bool {
+    match wake.recv_timeout(interval) {
+        Ok(()) => {
+            // One read answers every request that queued up behind it.
+            while wake.try_recv().is_ok() {}
+            true
+        }
+        Err(RecvTimeoutError::Timeout) => true,
+        Err(RecvTimeoutError::Disconnected) => false,
     }
 }
 
@@ -1990,20 +2058,23 @@ pub fn run(cwd: &Path, dry_run: bool) -> Result<()> {
         let (watched, tx) = (watched.clone(), tx.clone());
         std::thread::spawn(move || refresher(watched, woken, tx));
     }
+    let (wake_list, list_woken) = mpsc::channel();
+    let listing = Arc::new(AtomicBool::new(app.view == View::Worktrees));
+    {
+        let (listing, tx) = (listing.clone(), tx.clone());
+        std::thread::spawn(move || lister(paths, listing, list_woken, tx));
+    }
     let mut driver = Driver {
         exe: std::env::current_exe().context("locating the magictree binary")?,
         dry_run,
-        paths,
         tx,
         wake,
         watched,
+        wake_list,
+        listing,
         following: None,
         running: Arc::new(Mutex::new(None)),
     };
-    if app.view == View::Worktrees {
-        driver.apply(Effect::ListWorktrees, &mut app);
-    }
-
     let mut terminal = ratatui::try_init().context("opening the terminal")?;
     // Save the tab's title on the terminal's own stack and put it back on the
     // way out; a terminal without the stack ignores both.
@@ -2643,6 +2714,7 @@ mod tests {
             })),
             ports: "4100-4109".to_string(),
             live: Some(live),
+            running: Some(Running { up: 3, down: 0 }),
         };
         let mut app = App::new(Some(PathBuf::from("/code/repo-billing")), false);
         press(&mut app, KeyCode::Char('2'));
@@ -2697,6 +2769,52 @@ mod tests {
     }
 
     #[test]
+    fn the_worktree_list_says_what_runs_and_keeps_its_selection() {
+        let record = |id: &str, live: bool, up: usize, down: usize| RecordedWorktree {
+            repo_key: "abc".to_string(),
+            repo_path: Some(PathBuf::from("/code/repo")),
+            worktree_id: id.to_string(),
+            path: Some(PathBuf::from(format!("/code/repo-{id}"))),
+            ports: "4100-4109".to_string(),
+            live: Some(live),
+            running: Some(Running { up, down }),
+        };
+        let mut app = App::new(None, false);
+        assert!(screen(&mut app, 110, 14).contains("reading the worktrees"));
+
+        app.on_msg(Msg::Worktrees(vec![
+            record("billing", true, 15, 0),
+            record("idle", true, 0, 4),
+            record("broken", true, 7, 5),
+            record("old", false, 0, 0),
+        ]));
+        let text = screen(&mut app, 110, 14);
+        for (id, state) in [
+            ("billing", "15 up "),
+            ("idle", "stopped"),
+            ("broken", "7 up, 5 down"),
+            ("old", "gone"),
+        ] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(id) && line.contains(state)),
+                "{id}: {state}\n{text}"
+            );
+        }
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        app.on_msg(Msg::Worktrees(vec![
+            record("idle", true, 0, 4),
+            record("broken", true, 7, 5),
+        ]));
+        assert_eq!(
+            app.selected_worktree().map(|row| row.worktree_id.as_str()),
+            Some("broken")
+        );
+    }
+
+    #[test]
     fn a_gone_worktree_cannot_be_opened() {
         let mut app = App::new(None, false);
         assert_eq!(app.view, View::Worktrees);
@@ -2707,6 +2825,7 @@ mod tests {
             path: Some(PathBuf::from(format!("/code/repo-{id}"))),
             ports: "4100-4109".to_string(),
             live: Some(live),
+            running: Some(Running { up: 3, down: 0 }),
         };
         app.set_worktrees(vec![record("old", false), record("billing", true)]);
         assert_eq!(press(&mut app, KeyCode::Enter), None);
