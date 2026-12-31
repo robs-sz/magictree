@@ -67,7 +67,7 @@ are not rewritten.
 
 ```sh
 magictree list               # linked worktrees with their ports; not the primary checkout
-magictree list --all         # every recorded worktree, in every repository, live or gone
+magictree list --all         # every recorded worktree, in every repository, and what runs in it
 magictree ports              # this worktree's assignment
 magictree ports --release    # drop it: nothing stays reserved and no stack is touched
 magictree up --ports generated   # this checkout's stack, on its own block ports
@@ -86,12 +86,14 @@ needs them (`up`, `ports`, `env`) allocates again.
 
 `list` answers for one checkout, from `git worktree list`; `list --all` answers for the whole
 machine, from the state dir, and needs no checkout at all. It groups the records by repository
-— named by its primary checkout, since the state dir stores it under a hash — and marks each
-one `live`, `gone` (the checkout no longer exists, which is what `gc --all` reclaims), or
-`primary` for the checkout a repository's own stack runs in.
+— named by its primary checkout, since the state dir stores it under a hash — and says what
+runs in each one: `15 up`, `7 up, 8 down` when some of it crashed, failed or keeps
+restarting, `stopped`, `gone` (the checkout no longer exists, which is what `gc --all`
+reclaims), or `?` when Docker does not answer. The checkout a repository's own stack runs in
+has the id `main`.
 
-`rm` accepts a path, a branch name, a directory name, or an id from either listing — a row
-marked `primary` is the repository's own checkout and is refused — refuses a dirty worktree
+`rm` accepts a path, a branch name, a directory name, or an id from either listing — `main` is
+the repository's own checkout and is refused — refuses a dirty worktree
 unless `--force`, and never deletes a branch. An id is resolved in the current repository
 first, then in the state dir's records, so a worktree of any repository magictree knows can be
 removed from anywhere; an id two repositories share is refused, and the checkouts are named

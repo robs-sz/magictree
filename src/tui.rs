@@ -1482,15 +1482,14 @@ fn draw_services(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(table, area, &mut app.services);
 }
 
-/// What runs in a worktree, or that its checkout is gone.
 fn worktree_state(row: &RecordedWorktree) -> (String, Color) {
-    match (row.live, row.running) {
-        (Some(false), _) => ("gone".to_string(), Color::Red),
-        (None, _) | (_, None) => ("?".to_string(), Color::DarkGray),
-        (_, Some(Running { up: 0, .. })) => ("stopped".to_string(), Color::DarkGray),
-        (_, Some(Running { up, down: 0 })) => (format!("{up} up"), Color::Green),
-        (_, Some(Running { up, down })) => (format!("{up} up, {down} down"), Color::Yellow),
-    }
+    let color = match (row.live, row.running) {
+        (Some(false), _) => Color::Red,
+        (None, _) | (_, None | Some(Running { up: 0, .. })) => Color::DarkGray,
+        (_, Some(Running { down: 0, .. })) => Color::Green,
+        _ => Color::Yellow,
+    };
+    (row.state(), color)
 }
 
 fn draw_worktrees(frame: &mut Frame, app: &mut App, area: Rect) {

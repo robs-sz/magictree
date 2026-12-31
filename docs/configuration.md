@@ -33,7 +33,7 @@ keyed by repository and worktree, so **nothing is ever written into the checkout
 stop a worktree's processes after its checkout is gone. `gc` reconciles one repository;
 `magictree gc --all` sweeps every repository the state dir knows about, the only way to
 reclaim one that is itself gone, and `magictree list --all` reports those same records —
-repository by repository, each marked live, gone, or the primary checkout — from anywhere.
+repository by repository, each with what runs in it, or marked gone — from anywhere.
 `rm` needs none of that bookkeeping: it accepts a recorded id and drops the worktree's port
 block and state itself.
 

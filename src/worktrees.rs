@@ -800,9 +800,23 @@ pub struct RecordedWorktree {
     /// repository. `None` when no record ever named a path, which is also what
     /// `gc` leaves alone.
     pub live: Option<bool>,
-    /// What runs there. `None` until [`active_worktree_rows`] has asked, and when
+    /// What runs there. `None` until [`read_running`] has asked, and when
     /// Docker could not say.
     pub running: Option<Running>,
+}
+
+impl RecordedWorktree {
+    /// What runs there, or that its checkout is gone, in the words every
+    /// listing uses.
+    pub fn state(&self) -> String {
+        match (self.live, self.running) {
+            (Some(false), _) => "gone".to_string(),
+            (None, _) | (_, None) => "?".to_string(),
+            (_, Some(Running { up: 0, .. })) => "stopped".to_string(),
+            (_, Some(Running { up, down: 0 })) => format!("{up} up"),
+            (_, Some(Running { up, down })) => format!("{up} up, {down} down"),
+        }
+    }
 }
 
 /// How much of a worktree's stack runs.
@@ -832,12 +846,17 @@ pub fn all_worktree_rows(paths: &Paths) -> Vec<RecordedWorktree> {
 /// nothing is printed, whatever cannot be read.
 pub fn active_worktree_rows(paths: &Paths) -> Vec<RecordedWorktree> {
     let mut rows = worktree_records(paths, |path| read_assignment_or(path, |_| {}));
+    read_running(paths, &mut rows);
+    rows
+}
+
+/// Fill in what runs in each row's worktree.
+pub fn read_running(paths: &Paths, rows: &mut [RecordedWorktree]) {
     let containers = containers();
-    for row in &mut rows {
+    for row in rows {
         let dir = paths.worktree_dir(&row.repo_key, &row.worktree_id);
         row.running = running(&dir, row.path.as_deref(), containers.as_deref());
     }
-    rows
 }
 
 /// A container as `docker ps` lists it, with the labels that say whose it is.

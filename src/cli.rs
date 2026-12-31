@@ -1089,11 +1089,12 @@ fn cmd_list(args: ListArgs) -> Result<()> {
 /// key when no record named one. Nothing here is resolved from the current
 /// directory, so `-C` has no part in it.
 fn list_all(paths: &Paths) -> Result<()> {
-    let rows = worktrees::all_worktree_rows(paths);
+    let mut rows = worktrees::all_worktree_rows(paths);
     if rows.is_empty() {
         println!("no worktrees recorded");
         return Ok(());
     }
+    worktrees::read_running(paths, &mut rows);
     let mut gone = 0usize;
     let mut current: Option<&str> = None;
     for row in &rows {
@@ -1117,22 +1118,14 @@ fn list_all(paths: &Paths) -> Result<()> {
         } else {
             row.ports.as_str()
         };
-        // `live` is the rule `gc` reclaims by, so the two name the same set of
-        // leftovers: a path that is no longer a worktree of its repository.
-        // The primary checkout is a record like any other, but `rm` never
-        // removes it, so its row says which one it is instead of just "live".
-        let state = match row.live {
-            Some(true) if row.worktree_id == crate::repo::PRIMARY_WORKTREE_ID => "primary",
-            Some(true) => "live",
-            Some(false) => {
-                gone += 1;
-                "gone"
-            }
-            None => "?",
-        };
+        if row.live == Some(false) {
+            gone += 1;
+        }
         println!(
-            "  {:<10} {:<5} {:<44} {ports}",
-            row.worktree_id, state, path
+            "  {:<10} {:<12} {:<44} {ports}",
+            row.worktree_id,
+            row.state(),
+            path
         );
     }
     if gone > 0 {
