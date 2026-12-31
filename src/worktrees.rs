@@ -381,8 +381,8 @@ pub fn gc_all(paths: &Paths, timeout: Duration, apply: bool) -> Result<()> {
 pub fn forget(paths: &Paths, repo_key: &str, worktree_id: &str, timeout: Duration) -> Result<()> {
     let dir = paths.worktree_dir(repo_key, worktree_id);
     if dir.is_dir() {
-        for (name, pid) in run::recorded(&dir) {
-            if run::is_alive(pid) {
+        for (name, _) in run::recorded(&dir) {
+            if let Some(pid) = run::running(&dir, &name) {
                 println!("stopping {name} (pid {pid}) of worktree {worktree_id}");
             }
         }
@@ -565,8 +565,8 @@ fn sweep_worktree_state(
             }
             stale += 1;
             projects.extend(recorded_project(&dir));
-            for (name, pid) in run::recorded(&dir) {
-                if run::is_alive(pid) {
+            for (name, _) in run::recorded(&dir) {
+                if let Some(pid) = run::running(&dir, &name) {
                     println!(
                         "{} {name} (pid {pid}) of worktree {owner}",
                         if apply { "stopping" } else { "would stop" }

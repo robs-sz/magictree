@@ -49,6 +49,9 @@ fn read_stamp(runtime_dir: &Path, name: &str) -> Option<String> {
 /// process and signalled.
 fn process_start(pid: i32) -> Option<String> {
     let output = Command::new("ps")
+        // `lstart` is spelled in the caller's locale, and the stamp has to
+        // read the same from whichever shell asks.
+        .env("LC_ALL", "C")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .output()
         .ok()?;
@@ -71,6 +74,18 @@ pub fn is_alive(pid: i32) -> bool {
         Ok(()) => true,
         Err(Errno::EPERM) => true,
         Err(_) => false,
+    }
+}
+
+/// The pid of the recorded process, while it is still that process. A pid file
+/// outlives a crash or a reboot, and the system then hands its number to
+/// something else, so a pid that answers is not enough: its start time has to
+/// match the stamp. When either is unavailable, the pid alone decides.
+pub fn running(runtime_dir: &Path, name: &str) -> Option<i32> {
+    let pid = read_pid(runtime_dir, name).filter(|pid| is_alive(*pid))?;
+    match (read_stamp(runtime_dir, name), process_start(pid)) {
+        (Some(recorded), Some(actual)) if recorded != actual => None,
+        _ => Some(pid),
     }
 }
 

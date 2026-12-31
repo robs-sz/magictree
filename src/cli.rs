@@ -1741,10 +1741,7 @@ fn ensure(
                 }
                 _ => {
                     let mut step = progress.step();
-                    let alive = run::read_pid(&ctx.runtime_dir, &node.qual())
-                        .map(run::is_alive)
-                        .unwrap_or(false);
-                    let started = if alive {
+                    let started = if run::running(&ctx.runtime_dir, &node.qual()).is_some() {
                         step.detail(&format!("{}: already running", node.qual()));
                         Ok(())
                     } else {
@@ -1884,7 +1881,7 @@ fn cmd_down(args: DownArgs, dry_run: bool) -> Result<()> {
                 continue;
             }
             if node.runtime() == Some(Runtime::Host) {
-                if let Some(pid) = run::read_pid(&ctx.runtime_dir, &node.qual()) {
+                if let Some(pid) = run::running(&ctx.runtime_dir, &node.qual()) {
                     println!("would stop {} (pid {pid})", node.qual());
                 }
             }
@@ -1989,10 +1986,9 @@ fn cmd_restart(args: RestartArgs, dry_run: bool) -> Result<()> {
                     );
                 }
                 _ => {
-                    let pid = run::read_pid(&ctx.runtime_dir, &node.qual());
-                    let stopping = match pid {
-                        Some(pid) if run::is_alive(pid) => format!("stop (pid {pid}), then "),
-                        _ => String::new(),
+                    let stopping = match run::running(&ctx.runtime_dir, &node.qual()) {
+                        Some(pid) => format!("stop (pid {pid}), then "),
+                        None => String::new(),
                     };
                     println!("{}: would {}start again", node.qual(), stopping);
                 }
@@ -2182,9 +2178,9 @@ pub(crate) fn status_rows(ctx: &Ctx, probe: bool) -> Result<Vec<StatusRow>> {
                     })
                     .unwrap_or_else(|| "not created".to_string())
             }
-            _ => match run::read_pid(&ctx.runtime_dir, &node.qual()) {
-                Some(pid) if run::is_alive(pid) => format!("running (pid {pid})"),
-                _ => "stopped".to_string(),
+            _ => match run::running(&ctx.runtime_dir, &node.qual()) {
+                Some(pid) => format!("running (pid {pid})"),
+                None => "stopped".to_string(),
             },
         };
 
@@ -2499,10 +2495,7 @@ fn running_service(ctx: &Ctx) -> Result<Option<String>> {
                 }
             }
             _ => {
-                if run::read_pid(&ctx.runtime_dir, &node.qual())
-                    .map(run::is_alive)
-                    .unwrap_or(false)
-                {
+                if run::running(&ctx.runtime_dir, &node.qual()).is_some() {
                     return Ok(Some(node.qual()));
                 }
             }

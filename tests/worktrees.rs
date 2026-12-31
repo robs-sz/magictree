@@ -166,6 +166,33 @@ fn runtime_with_process(paths: &Paths, linked: &Repo, fixture: &Fixture) -> (Pat
     (runtime, pid)
 }
 
+/// After a reboot the pid in a leftover pid file belongs to somebody else. It
+/// answers, and it is still not the service.
+#[test]
+fn a_recycled_pid_is_not_the_recorded_process() {
+    let fixture = Fixture::new();
+    let runtime = fixture.path().join("runtime");
+    let pid = run::start(
+        &runtime,
+        "web",
+        "sleep 300",
+        fixture.path(),
+        &BTreeMap::new(),
+    )
+    .expect("start");
+    assert_eq!(run::running(&runtime, "web"), Some(pid));
+
+    let file = run::pid_file(&runtime, "web");
+    let recorded = std::fs::read_to_string(&file).expect("pid file");
+    std::fs::write(&file, format!("{pid} Tue_Dec_8_12:20:47_2020\n")).expect("recycle");
+    assert!(run::is_alive(pid));
+    assert_eq!(run::running(&runtime, "web"), None);
+
+    std::fs::write(&file, recorded).expect("restore");
+    assert!(run::stop(&runtime, "web", STOP_TIMEOUT).expect("stop"));
+    assert_eq!(run::running(&runtime, "web"), None);
+}
+
 #[test]
 fn gc_all_reclaims_a_repository_that_is_gone() {
     // A repository-scoped sweep needs the repository. This is the case it cannot

@@ -739,11 +739,10 @@ impl Ctx {
                 );
             }
             None => {
-                if let Some(pid) = run::read_pid(&self.runtime_dir, &node.qual()) {
-                    let state = if run::is_alive(pid) {
-                        format!("running (pid {pid}) but not answering")
-                    } else {
-                        "exited".to_string()
+                if run::read_pid(&self.runtime_dir, &node.qual()).is_some() {
+                    let state = match run::running(&self.runtime_dir, &node.qual()) {
+                        Some(pid) => format!("running (pid {pid}) but not answering"),
+                        None => "exited".to_string(),
                     };
                     let _ = write!(report, "\n  process  {state}");
                 }
